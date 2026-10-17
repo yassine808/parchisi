@@ -1343,30 +1343,63 @@ namespace Parchisi
         // elevated - it opened *behind* whatever the user already had open, so a run
         // could look like it had done nothing at all (observed here: a prompt hidden
         // behind a maximised browser, while the launcher logged its hwnd). Every
-        // question in this file is therefore a real dialog, and Attention() gives it
-        // the chance a background window is allowed to ask for: it takes focus, and
-        // if something else holds focus it flashes its taskbar button.
+        // question in this file is therefore a real dialog, and Attention() is what
+        // makes it impossible to miss.
         //
-        // TopMost = true was not enough on its own. Measured, not assumed: the
-        // WS_EX_TOPMOST bit stayed clear, and it stayed clear for a plain test form
-        // too - on this box, with NVIDIA Overlay / Broadcast and Discord's overlay
-        // running, an ordinary app cannot enter the topmost band (SetWindowPos returns
-        // True and the bit never lands; the taskbar still manages it, so the mechanism
-        // itself works).
+        // Measured, not assumed (dist\launcher.log, 00:00:36): the dialog was shown
+        // while the user was in another window and the log recorded activated=False.
+        // Six one-shot taskbar flashes later the process was killed unread - the run
+        // ended with no answer at all. Form.Activate() alone cannot win that: Windows
+        // only lets the process that owns the foreground hand it on, and by the time
+        // the checks reach a question the launcher's launch-time foreground right has
+        // expired.
+        //
+        // The fix is the input-queue attach: join this thread's input to the thread
+        // that owns the foreground, take the foreground, detach. That is the one way
+        // a background process is allowed to raise its own window. If even that is
+        // refused (a fullscreen game, a higher-integrity foreground window), the
+        // prompt flashes in the taskbar with FLASHW_TIMERNOFG - until it is brought
+        // up, not six flashes and stop.
+        //
+        // TopMost = true stays on the forms as belt and braces. On this box the
+        // WS_EX_TOPMOST bit does not land even for a plain test form (NVIDIA
+        // Overlay / Broadcast and Discord's overlay are running), so the attach is
+        // what actually does the work here.
         static void Attention(Form f)
         {
-            SetWindowPos(f.Handle, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
             f.Activate();
-            // Form.Activate() returns void, so "did we get focus?" is answered by
-            // asking the OS who the foreground window actually is.
+            // Activate() returns void, so "did we get focus?" is answered by asking
+            // the OS who the foreground window actually is.
             var activated = GetForegroundWindow() == f.Handle;
+
             if (!activated)
             {
+                var foreground = GetForegroundWindow();
+                var fgThread = GetWindowThreadProcessId(foreground, IntPtr.Zero);
+                var myThread = GetCurrentThreadId();
+                if (fgThread != 0 && fgThread != myThread &&
+                    AttachThreadInput(myThread, fgThread, true))
+                {
+                    try
+                    {
+                        BringWindowToTop(f.Handle);
+                        SetForegroundWindow(f.Handle);
+                        SetFocus(f.Handle);
+                    }
+                    finally { AttachThreadInput(myThread, fgThread, false); }
+                    activated = GetForegroundWindow() == f.Handle;
+                }
+            }
+
+            if (!activated)
+            {
+                // Last resort: topmost (where it works) and flash until foreground.
+                SetWindowPos(f.Handle, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
                 var fi = new Flashwinfo();
                 fi.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(Flashwinfo));
                 fi.hwnd = f.Handle;
-                fi.dwFlags = FlashAll;
-                fi.uCount = 6;
+                fi.dwFlags = FlashAll | FlashTimerNoFg;
+                fi.uCount = 0;
                 fi.dwTimeout = 0;
                 FlashWindowEx(ref fi);
             }
@@ -1376,6 +1409,24 @@ namespace Parchisi
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SetFocus(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern uint GetCurrentThreadId();
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern int GetWindowLong(IntPtr hWnd, int index);
@@ -1398,6 +1449,9 @@ namespace Parchisi
 
         const int GwlExstyle = -20;
         const uint FlashAll = 3;
+        // FLASHW_TIMERNOFG: flashes until the window is brought to the foreground,
+        // so "keep flashing" cannot outlive the question itself.
+        const uint FlashTimerNoFg = 12;
         static readonly IntPtr HwndTopmost = new IntPtr(-1);
         const uint SwpNoMove = 0x0002, SwpNoSize = 0x0001, SwpNoActivate = 0x0010;
 
