@@ -5,7 +5,8 @@
 - [x] Login callback: browser redirect (fbconnect/skps) handed back into the game via the launcher
 - [ ] Browser handoff verified end-to-end: Android Custom Tabs -> Windows default browser (Brave)
 - [x] Manifest, CI, README updated for the new shape
-- [ ] Build + end-to-end test on this machine (WSA install, game launch, callback)
+- [x] Install + launch + callback verified on this machine
+- [ ] In-game Facebook button -> Brave -> back into the game (blocked: WSA has no internet)
 
 ## Log
 
@@ -45,4 +46,26 @@
 - Next: restart Windows, re-run `dist\PlayParchisi.exe --yes` (WSA and payload are
   cached, so it goes straight to the game install), then finish the launch and
   callback round-trip test.
+
+### 2026-12-15 - game installed, launch and callback verified; WSA networking broke
+- Goal: get past the missing adb port, install the game, and test the login handoff.
+- Done: the missing port was a Windows excluded range (58512-58611, Hyper-V/WinNAT).
+  Stopping and restarting `winnat` released it, and WSA then bound 58526. Accepted the
+  "Allow ADB debugging?" prompt ("Always allow"); adb reports `device` (Android 13,
+  SDK 33). Re-ran `dist\PlayParchisi.exe --yes`: check 11 installed the game in 27.2 s
+  (`adb install-multiple`, PNG split) and check 12 showed the game window in 2 s.
+  Callback handoff proven with `--callback fbconnect://cct.com.superking.parchisi.star/test`:
+  exit 0, logs "redirect handed to the game", focus moves to
+  `com.facebook.CustomTabActivity`. (`cct.371497349895146` is not registered by the
+  app; only the package-scoped authority resolves.)
+- Blocked: the game's login webview is blank because WSA has no internet. The guest
+  has no default route; the host's `WSLCore` HNS/ICS network has `ICSFlags: 0` (no
+  public adapter), and WinNAT holds no NAT instance (`New-NetNat` fails "IPV6 is not
+  supported"). After `wsl --shutdown` + ICS restart, WsaService failed with error 87;
+  re-registering `C:\WSA\AppxManifest.xml` restored the service, but WsaClient now
+  crashes on every launch (0xc0000409 in ucrtbase), so the VM no longer boots.
+- Next: reboot Windows to rebuild the WSL/ICS network and WSA VM (Yassine chose to
+  stop here for now). After boot: confirm WSA boots and 58526 binds (if it is
+  reserved again, restart `winnat`), then test the in-game Facebook button and the
+  no-UAC double-click timing.
 
