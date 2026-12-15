@@ -44,7 +44,7 @@ jobs:
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci\check.ps1 -Check hygiene
 
   manifest:
-    name: "check 3/8 - manifest: self-elevate + PerMonitorV2"
+    name: "check 3/8 - manifest: asInvoker + PerMonitorV2"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
