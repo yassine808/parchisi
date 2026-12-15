@@ -29,3 +29,20 @@
   this machine (Windows was reinstalled 2026-10-23).
 - Next: needs Yassine's OK to download WSA (~0.7 GB) + payload (537 MB) and prove
   the round-trip on this machine.
+
+### 2026-12-15 - WSA provisioning attempt on this machine
+- Goal: install WSA + the game payload here, then prove launch and the login callback.
+- Done: ran `dist\PlayParchisi.exe --yes` from an elevated shell. Checks 1-10 passed:
+  WSA 2407.40000.4.0 downloaded (713 MB), extracted to C:\WSA, registered and booted
+  (Play Store window in ~6 s). Payload downloaded (537 MB, SHA-256 verified) and
+  extracted to `%LOCALAPPDATA%\Parchisi\cache\payload`.
+- Blocked: check 11 (game install) failed - adb could not connect to 127.0.0.1:58526.
+  Developer Mode is On in WSA Settings, but WsaClient opens no TCP listener at all and
+  the app's settings.dat is untouched since registration. Android itself boots fine
+  (BOOT_COMPLETED in logcat, adbd listening on vsock:5555). This is the known
+  "port 58526 missing after a fresh WSA install" state; the documented cure is a
+  Windows restart (the bundled Install.ps1 also restarts for Virtual Machine Platform).
+- Next: restart Windows, re-run `dist\PlayParchisi.exe --yes` (WSA and payload are
+  cached, so it goes straight to the game install), then finish the launch and
+  callback round-trip test.
+
