@@ -34,6 +34,7 @@ $dist   = Join-Path $root 'dist'
 $tools  = Join-Path $root 'tools'
 $csc    = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $refDir = 'C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8.1'
+$fwDir  = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
 
 Write-Host "== build: Parchisi STAR launcher ==" -ForegroundColor Cyan
 Write-Host "  source : $src"
@@ -41,7 +42,15 @@ Write-Host "  config : $Configuration"
 
 if (-not (Test-Path $src)) { throw "missing source: $src" }
 if (-not (Test-Path $csc)) { throw "missing compiler: $csc" }
-if (-not (Test-Path $refDir)) { throw "missing .NET reference assemblies: $refDir" }
+if (-not (Test-Path $refDir)) {
+    # A fresh Windows install ships the 4.x runtime but not the targeting pack.
+    # Everything below exists in the runtime directory except the two
+    # UIAutomation assemblies, which live in the GAC - so a clean box can build
+    # without a 100 MB SDK download. The resolving of those two is below.
+    if (-not (Test-Path $fwDir)) { throw "missing .NET Framework runtime: $fwDir" }
+    Write-Host "  refs   : no targeting pack; using the runtime directory" -ForegroundColor DarkGray
+    $refDir = $fwDir
+}
 
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
@@ -77,9 +86,23 @@ $argList = @(
     '/r:System.Web.Extensions.dll'
 
     # UI Automation - the first-run consent dialog is driven through this
-    '/r:UIAutomationClient.dll'
-    '/r:UIAutomationTypes.dll'
+    # (added below: the targeting pack has them, the runtime directory does not)
 )
+
+# UIAutomation lives in the targeting pack; without one, take it from the GAC.
+# The full path is required because csc does not search the versioned GAC dirs.
+$uiaRefs = @()
+foreach ($n in @('UIAutomationClient', 'UIAutomationTypes')) {
+    $direct = Join-Path $refDir "$n.dll"
+    if (Test-Path $direct) { $uiaRefs += "/r:$n.dll"; continue }
+    $hit = Get-ChildItem 'C:\Windows\Microsoft.NET\assembly\GAC_MSIL' -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq $n } |
+        ForEach-Object { Get-ChildItem $_.FullName -Recurse -Filter "$n.dll" -ErrorAction SilentlyContinue } |
+        Select-Object -First 1
+    if (-not $hit) { throw "missing $n.dll (no targeting pack and no GAC copy)" }
+    $uiaRefs += "/r:$($hit.FullName)"
+}
+$argList += $uiaRefs
 
 # csc takes the bare flag, not /optimize:True
 if ($Configuration -eq 'Release') { $argList += '/optimize' } else { $argList += '/optimize-' }

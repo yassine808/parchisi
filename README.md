@@ -1,11 +1,15 @@
 # Parchisi STAR — one-exe launcher for Windows
 
 A single double-clickable `PlayParchisi.exe` that takes a plain Windows 11 PC from
-"nothing installed" to "Parchisi STAR is running". It checks the machine, fetches
-what it is missing, installs the game, and leaves when the game closes.
+"nothing installed" to "Parchisi STAR is running". The first run checks the machine,
+fetches what it is missing and installs the game; every run after that is a direct
+launch — no UAC prompt, no checks, just the game — and the launcher leaves when the
+game closes.
 
-There is no installer, no driver, no service, no registry editing and no folder to
-clean up. It is one file, it tells you what it is doing, and it logs everything.
+There is no installer, no driver, no service and no folder to clean up. It is one
+file, it tells you what it is doing, and it logs everything. The only thing it
+writes outside its own folder is one registry entry per login callback scheme, in
+your own user hive, so the browser's login redirect can come back to the game.
 
 ---
 
@@ -15,9 +19,11 @@ Grab `PlayParchisi.exe` from the
 [latest release](https://github.com/yassine808/parchisi/releases/latest)
 and double-click it.
 
-The exe is self-elevating: Windows will show a UAC prompt, because registering the
-Android subsystem needs administrator rights. That is the only thing the launcher
-asks of you up front.
+The **first** run asks for administrator rights, because registering the Android
+subsystem needs them: Windows shows one UAC prompt. Once the machine is set up,
+double-clicking the same exe opens Parchisi STAR directly — the launcher only
+re-runs the checks (and asks for admin again) if something is actually missing or
+broken.
 
 > **Name is load-bearing.** The file must stay `PlayParchisi.exe`. Antivirus
 > heuristics key on the filename when deciding that a process is spawning the
@@ -28,8 +34,10 @@ asks of you up front.
 
 ## What it does
 
-The launcher runs **12 checks in order**. Every check either passes, or fails with
-a window naming the check, the cause and what to do about it. Nothing is guessed.
+The launcher runs **12 checks in order** the first time, and again only when a
+launch fails or something it installed has gone. Every check either passes, or
+fails with a window naming the check, the cause and what to do about it. Nothing
+is guessed.
 
 | # | Check | What it verifies |
 |---|-------|------------------|
@@ -45,6 +53,12 @@ a window naming the check, the cause and what to do about it. Nothing is guessed
 | 10 | WSA boot | The subsystem actually boots to a usable state |
 | 11 | game files + install | The game APKs are fetched and installed |
 | 12 | launch | The game starts and its window appears |
+
+On a machine that already passed all twelve, a double-click takes the direct path:
+it re-points the login callbacks at itself, opens
+`wsa://com.superking.parchisi.star`, and waits for the game window. On a warm
+subsystem that is a second or two. If no window appears, the run quietly hands over
+to the full checks instead of leaving you with nothing.
 
 Once the game window is gone, the launcher exits — it stays alive only as long as
 the game does, so it never sits in the background holding anything.
@@ -65,7 +79,7 @@ both showing the exact size and the source before you agree:
    build at [`MustardChef/WSABuilds`](https://github.com/MustardChef/WSABuilds).
    The launcher picks the GApps x64 build from the newest release.
 
-2. **The game files** — the game APKs, Firefox and the `adb` installer tool,
+2. **The game files** — the game APKs and the `adb` installer tool,
    bundled as one `ParchisiPayload.zip` from this repository's own
    [releases](https://github.com/yassine808/parchisi/releases).
 
@@ -81,15 +95,29 @@ Already-downloaded files are reused, so a second run costs nothing.
 
 ---
 
-## Why Firefox is in there
+## Why the Facebook login opens in your Windows browser
 
 The game's own built-in browser is too old for Facebook: the WebView reports a
 user agent Facebook rejects, so **logging in through the game fails**.
 
-The launcher therefore installs Firefox as well and makes it the default browser
-inside Android, so a login tap opens in a browser that Facebook accepts. This step
-is best-effort — if it fails, the game still runs and you just cannot log in with
-Facebook.
+WSA already bridges the other way. Its own helper,
+`com.microsoft.windows.userapp`, is at once the Android browser and a Chrome
+Custom Tabs provider, so links — including Facebook's login page — are handed to
+your Windows default browser. The launcher makes sure of three things:
+
+- no browser *inside* Android holds the browser role, so nothing intercepts the
+  link (an older launcher build installed Firefox for exactly this, and that
+  install is now removed);
+- the three callback schemes the game declares (`fbconnect`,
+  `fb371497349895146`, `skps`) are registered in your user registry to point at
+  the launcher itself. When Facebook redirects, your browser starts
+  `PlayParchisi.exe --callback <uri>`, which hands that URI to the running game
+  over the Android debug bridge and exits — no window, no checks, no UAC;
+- the Android browser role sits on the Windows bridge.
+
+All of this is best-effort: if it fails, the game still runs, but a login may
+fall back to the WebView that Facebook rejects. Older `ParchisiPayload.zip`
+releases still carry the Firefox APKs; the current launcher ignores them.
 
 ---
 
@@ -148,8 +176,9 @@ This produces `dist\PlayParchisi.exe`. There are no dependencies to restore and 
 .NET SDK to install: it compiles with the C# compiler that ships inside the
 Windows .NET Framework, and the resulting exe runs on a stock Windows 11 machine.
 
-The build embeds the game's own icon and a manifest that makes the exe self-elevate
-and declare per-monitor DPI awareness.
+The build embeds the game's own icon and a manifest that keeps the exe unelevated
+(`asInvoker`) and declares per-monitor DPI awareness; the run that needs admin asks
+for it itself.
 
 ---
 
@@ -165,7 +194,7 @@ powershell -ExecutionPolicy Bypass -File tools\ci\check.ps1 -Check source
 | Check | Guards against |
 |-------|----------------|
 | `hygiene` | Personal paths, session temp dirs and unfinished-work markers in the files that ship |
-| `manifest` | Losing `requireAdministrator` (registration fails 0x80073D28) or PerMonitorV2 (prompts draw wrong at non-100% scaling) |
+| `manifest` | Turning the exe back into `requireAdministrator` (a UAC prompt on every launch, including the ones that need no admin) or losing PerMonitorV2 (prompts draw wrong at non-100% scaling) |
 | `readme` | A relative link or screenshot in this file pointing at something that no longer exists |
 | `dialogs` | A `MessageBox.Show` outside the single-instance notice — an elevated `MessageBox` opens behind your other windows and reads as "the exe did nothing" |
 | `tray` | A tray status string too long for the 63-character budget, which gets cut off silently |

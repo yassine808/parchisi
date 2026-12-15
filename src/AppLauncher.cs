@@ -7,14 +7,27 @@
 // front before anything is downloaded - Developer Mode, WSA, game files - and
 // (b) a small non-blocking notice when the USER must act (consent dialog).
 //
+// Two modes:
+//   desktop  the normal double-click. If the machine is already provisioned
+//            (the two markers exist and adb is cached) this launches the game
+//            and nothing else: no UAC, no checks, no windows. Anything missing
+//            hands over to the elevated setup run.
+//   setup    elevated (`--setup`). The 12 checks below, run once on a clean
+//            machine and again only when a repair is needed.
+//
 // Hard constraints this file encodes (do not break):
 //   1. Boot goes through protocol activation (wsa://). WsaClient.exe is never
 //      launched directly: without package identity its DLL graph fails.
-//   2. There is NO Play Store flow and NO Google sign-in. The game, Firefox
-//      and adb ship in one zip on this repo's own releases and are installed
-//      with adb install-multiple. Firefox is required for Facebook login
-//      (WSA's WebView UA is rejected by Facebook), texture split is MANDATORY
-//      (the .astc variant renders black).
+//   2. There is NO Play Store flow and NO Google sign-in. The game and adb ship
+//      in one zip on this repo's own releases and are installed with adb
+//      install-multiple. The texture split is MANDATORY (the .astc variant
+//      renders black). Links and the Facebook login belong in the WINDOWS
+//      default browser: WSA's own bridge (com.microsoft.windows.userapp) is
+//      both the Android browser role holder and a Custom Tabs provider, so the
+//      login page is handed to Brave. Facebook then redirects to
+//      fbconnect://cct.<package>/, which the launcher registers - the browser
+//      starts this exe with `--callback`, and that one-shot path pushes the URI
+//      back into the game over adb and exits. Nothing else runs in that mode.
 //   3. PlayParchisi.exe keeps its name on purpose: AV heuristics key on the
 //      filename for the WsaClient spawn.
 //
@@ -723,7 +736,8 @@ namespace Parchisi
         internal const string PackageName = "MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe";
         internal const string PackageFamily = "MicrosoftCorporationII.WindowsSubsystemForAndroid";
         internal const string GamePackage = "com.superking.parchisi.star";
-        internal const string FirefoxPackage = "org.mozilla.firefox";
+        internal const string FirefoxPackage = "org.mozilla.firefox";   // only to remove what older builds installed
+        internal const string UserAppPackage = "com.microsoft.windows.userapp";  // Android browser + Custom Tabs -> Windows
         // WSA boot goes through protocol activation of a package that is always
         // present in the GApps build; the store window is closed again after boot.
         internal const string BootPackage = "com.android.vending";
@@ -754,8 +768,168 @@ namespace Parchisi
 
             var dir = AppDomain.CurrentDomain.BaseDirectory;
             Cfg.Load(dir, args);
-            Log.Init(dir);
 
+            // The Windows browser starts this exe with the game's login redirect.
+            // That path is deliberately first and small: no mutex, no tray, no
+            // elevation, no checks - it pushes one URI into the running game and
+            // leaves. Taking the single-instance gate here would make the redirect
+            // fail whenever another copy of the launcher happened to be running.
+            var callback = CallbackUri(args);
+            if (callback != null) return DeliverCallback(dir, callback);
+
+            Log.Init(dir);
+            Log.Info("mode     : " + (IsElevated() ? "setup (elevated)" : "desktop"));
+
+            Console.CancelKeyPress += (s, e) => { e.Cancel = true; Cancelled = true; };
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => { Cancelled = true; Notice.Close(); Status.Close(); Tray.Stop(); CleanupTemp(); Log.Close(); };
+
+            int exit;
+            try
+            {
+                // Once provisioned this is the whole program: one protocol
+                // activation, one window probe, then it follows the game until it
+                // closes. Anything missing hands over to the elevated setup run.
+                if (Provisioned())
+                {
+                    int? direct = FastRun();
+                    if (direct.HasValue) { Log.Close(); return direct.Value; }
+                }
+                exit = IsElevated() ? SetupRun() : ElevateSetup(args);
+            }
+            catch (OperationCanceledException) { Log.Warn("cancelled"); exit = 130; }
+            catch (Exception ex) { Log.Err("unhandled exception: " + ex); exit = 1; ShowFailureWindow("unexpected error", ex.Message, ""); }
+
+            Log.Close();
+            return exit;
+        }
+
+        // ------------------------------------------------------- desktop path
+        // The normal double-click. No UAC: this only launches what setup already
+        // installed. Null means "not actually ready" and the caller repairs the
+        // machine; an int means the run is over.
+        static int? FastRun()
+        {
+            Mutex gate = null;
+            var owned = false;
+            try { gate = new Mutex(false, "Local\\PlayParchisiLaunch"); }
+            catch (Exception ex) { Log.Warn("launch gate: " + ex.Message); return null; }
+
+            try
+            {
+                try { owned = gate.WaitOne(0); }
+                catch (AbandonedMutexException) { owned = true; }
+                if (!owned) { Log.Info("another launch is already in progress; exiting"); return 0; }
+
+                // Registry-only and cheap, but it keeps the login redirect pointing
+                // at this exe if the folder moved since setup last ran.
+                RegisterCallbackSchemes();
+
+                Log.Info("provisioned: launching " + GamePackage + " directly");
+                if (!Open("wsa://" + GamePackage))
+                {
+                    Log.Warn("  the wsa:// protocol did not start; setup will repair the install");
+                    return null;
+                }
+
+                // A warm WSA opens the game in a second or two. A cold one takes
+                // longer, so the bubble appears only after 4 s and never on a fast
+                // start. No window at all means the install is broken (WSA gone,
+                // game uninstalled) and setup is the right answer.
+                var sw = Stopwatch.StartNew();
+                var seen = false;
+                var bubble = false;
+                while (sw.ElapsedMilliseconds < LaunchConfirmMs)
+                {
+                    Wait(1000);
+                    if (GameWindowPresent()) { seen = true; break; }
+                    if (!bubble && sw.ElapsedMilliseconds > 4000)
+                    {
+                        bubble = true;
+                        Status.Show("Starting Parchisi STAR...");
+                    }
+                }
+                Status.Close();
+
+                if (!seen)
+                {
+                    Log.Warn("no game window within " + (LaunchConfirmMs / 1000) +
+                             "s; running setup to check the install");
+                    return null;
+                }
+
+                Log.Ok("game window visible after " + (sw.ElapsedMilliseconds / 1000) + "s");
+                WaitForGameToClose();
+                return 0;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                Log.Warn("direct launch failed: " + ex.Message);
+                return null;
+            }
+            finally
+            {
+                Status.Close();
+                if (owned) { try { gate.ReleaseMutex(); } catch { } }
+                gate.Close();
+            }
+        }
+
+        static void WaitForGameToClose()
+        {
+            // Three consecutive misses (~12 s) rather than one, because a single
+            // scan can miss a window that is really there (a resize, a fullscreen
+            // toggle, a momentary animation).
+            Tray.SetStatus("playing - closes with the game");
+            var miss = 0;
+            while (true)                            // Wait() throws if the user picks Exit
+            {
+                Wait(3000);
+                if (GameWindowPresent()) { miss = 0; continue; }
+                if (++miss >= 3) { Log.Ok("game closed - exiting with the game"); return; }
+            }
+        }
+
+        // Relaunch ourselves elevated. The exe is asInvoker on purpose (see
+        // tools\app.manifest): requiring administrator on every double-click made
+        // a working install cost a UAC prompt, which is not what an app icon does.
+        static int ElevateSetup(string[] args)
+        {
+            var exe = Assembly.GetExecutingAssembly().Location;
+            var line = "--setup";
+            for (var i = 0; i < args.Length; i++)
+            {
+                if (args[i].Equals("--setup", StringComparison.OrdinalIgnoreCase)) continue;
+                line += " " + QuoteArg(args[i]);
+            }
+
+            Log.Info("setup is required; asking Windows for administrator rights");
+            try
+            {
+                var psi = new ProcessStartInfo(exe, line) { UseShellExecute = true, Verb = "runas" };
+                using (var p = Process.Start(psi))
+                    Log.Ok("setup started" + (p == null ? "" : " (pid " + p.Id + ")"));
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                // 1223 = the user answered No to the UAC prompt. A decision, not a
+                // fault: nothing changed and the next double-click asks again.
+                Log.Warn("setup was not started: " + ex.Message);
+                return 1223;
+            }
+        }
+
+        static string QuoteArg(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "\"\"";
+            if (s.IndexOfAny(new[] { ' ', '\t', '"' }) < 0) return s;
+            return "\"" + s.Replace("\"", "\\\"") + "\"";
+        }
+
+        // The elevated half: the 12 checks, the tray icon and the failure window.
+        static int SetupRun()
+        {
             bool created;
             Mutex mtx = null;
             // NB: "Global\\Name" - exactly two backslashes in the C# source, one in the
@@ -763,39 +937,136 @@ namespace Parchisi
             // not a legal kernel-object name: the constructor throws, every launch dies
             // on exit code 2, and the catch below logs it and returns with no window at
             // all - the exe appears to do nothing. Caught on the first clean-machine run.
-            try { mtx = new Mutex(true, "Global\\PlayParchisiLauncher", out created); }
+            try { mtx = new Mutex(true, "Global\\PlayParchisiSetup", out created); }
             catch (Exception ex)
             {
                 // Assuming exclusivity after a FAILURE was backwards: if the mutex cannot
                 // be created a second instance may well own it, and two writers on one
                 // .part file corrupt the download.
                 Log.Err("single-instance mutex: " + ex.Message);
-                Log.Close();
                 return 2;
             }
             if (!created)
             {
                 Log.Warn("another launcher instance is already running; exiting");
-                MessageBox.Show("The launcher is already running.", "Parchisi STAR",                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Log.Close();
+                MessageBox.Show("The launcher is already running.", "Parchisi STAR",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+                mtx.Close();
                 return 2;
             }
 
-            Console.CancelKeyPress += (s, e) => { e.Cancel = true; Cancelled = true; };
-            AppDomain.CurrentDomain.ProcessExit += (s, e) => { Cancelled = true; Notice.Close(); Status.Close(); Tray.Stop(); CleanupTemp(); Log.Close(); };
+            try
+            {
+                Tray.OnExit = () => { Cancelled = true; };   // menu "Exit launcher" == Ctrl+C
+                Tray.Start();
+                try { return Run(); }
+                catch (OperationCanceledException) { Log.Warn("cancelled"); return 130; }
+                catch (Exception ex)
+                {
+                    Log.Err("unhandled exception: " + ex);
+                    ShowFailureWindow("unexpected error", ex.Message, "");
+                    return 1;
+                }
+            }
+            finally
+            {
+                Tray.Stop();
+                try { mtx.ReleaseMutex(); } catch { }
+                mtx.Close();
+            }
+        }
 
-            Tray.OnExit = () => { Cancelled = true; };   // menu "Exit launcher" == Ctrl+C
-            Tray.Start();
+        // --------------------------------------------------- login callback
+        // Windows protocol handlers pass the URL as the next argument (registry
+        // command: `--callback "%1"`). Both spellings are accepted so the handler
+        // keeps working if it is ever registered by hand.
+        static string CallbackUri(string[] args)
+        {
+            for (var i = 0; i < args.Length; i++)
+            {
+                if (args[i].Equals("--callback", StringComparison.OrdinalIgnoreCase))
+                    return i + 1 < args.Length ? args[i + 1] : null;
+                if (args[i].StartsWith("--callback=", StringComparison.OrdinalIgnoreCase))
+                    return args[i].Substring("--callback=".Length);
+            }
+            return null;
+        }
 
-            int exit;
-            try { exit = Run(); }
-            catch (OperationCanceledException) { Log.Warn("cancelled"); exit = 130; }
-            catch (Exception ex) { Log.Err("unhandled exception: " + ex); exit = 1; ShowFailureWindow("unexpected error", ex.Message, ""); }
+        static bool IsCallbackUri(string uri)
+        {
+            if (string.IsNullOrEmpty(uri)) return false;
+            foreach (var scheme in CallbackSchemes)
+                if (uri.StartsWith(scheme + ":", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
 
-            Tray.Stop();
-            try { mtx.ReleaseMutex(); } catch { }
-            Log.Close();
-            return exit;
+        // One URI, one adb call. This is the piece that completes a login started
+        // in Brave: Facebook answers on fbconnect://cct.<package>/, the browser
+        // hands that to this exe, and adb delivers it to the app as a VIEW intent
+        // - the exact intent Android would have raised itself if the browser had
+        // been inside WSA.
+        static int DeliverCallback(string dir, string uri)
+        {
+            Log.Init(dir);
+            try
+            {
+                if (!IsCallbackUri(uri))
+                {
+                    Log.Warn("login callback ignored (not a scheme this game uses): " + uri);
+                    return 1;
+                }
+                Log.Info("login callback: " + uri);
+
+                var adb = AdbPath;
+                if (adb == null)
+                {
+                    Log.Warn("  adb is not cached; cannot hand the redirect to the game (run setup again)");
+                    return 1;
+                }
+
+                // The game is running, so the bridge should already be open; give it
+                // a few seconds in case the redirect arrived while Windows was still
+                // bringing the game back to the foreground.
+                for (var i = 0; i < 10 && !PortOpen(AdbPort); i++) Thread.Sleep(500);
+
+                var cmd = "-s 127.0.0.1:" + AdbPort + " shell am start -a android.intent.action.VIEW -d " +
+                          ShQuote(uri) + " -p " + GamePackage;
+                string o;
+                if (Run(adb, cmd, "login callback", 45000, out o) &&
+                    (o ?? "").IndexOf("Error", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    Log.Ok("  redirect handed to the game");
+                    return 0;
+                }
+                Log.Warn("  adb could not deliver the redirect: " + Tail(o));
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("login callback failed: " + ex.Message);
+                return 1;
+            }
+            finally { Log.Close(); }
+        }
+
+        // adb runs the command through the device's sh, so the URI needs shell
+        // quoting, not Windows quoting: '...' keeps & and ; inert, and an embedded
+        // single quote is closed, escaped and reopened the POSIX way.
+        static string ShQuote(string s)
+        {
+            return "'" + (s ?? "").Replace("'", "'\\''") + "'";
+        }
+
+        static bool Provisioned()
+        {
+            if (!File.Exists(MarkerPath) || !File.Exists(InstallMarker)) return false;
+            if (!File.Exists(Path.Combine(Cfg.WsaRoot, "AppxManifest.xml"))) return false;
+            if (AdbPath == null)
+            {
+                Log.Info("adb is not cached any more; setup will restore it");
+                return false;
+            }
+            return true;
         }
 
         static int Run()
@@ -2882,20 +3153,15 @@ namespace Parchisi
         }
 
         // ----------------------------------------- 10. game files + sideload install
-        // No Play Store, no sign-in: the game, Firefox and adb ship as one zip on this
-        // repo's own releases, downloaded with the same ask-first machinery as the WSA
-        // archive. The PNG texture split is MANDATORY (.astc renders black); Firefox is
-        // required for Facebook login but best-effort - it never blocks the launch.
+        // No Play Store, no sign-in: the game and adb ship as one zip on this repo's
+        // own releases, downloaded with the same ask-first machinery as the WSA
+        // archive. The PNG texture split is MANDATORY (.astc renders black).
         static string InstallMarker { get { return Path.Combine(Cfg.WsaRoot, ".pp-game"); } }
         static string PayloadDir { get { return Path.Combine(Cfg.CacheDir, "payload"); } }
 
         static readonly string[] GameApks =
         {
             "base.apk", "split_config.arm64_v8a.apk", "split_config.etc1_rgb8_group_hd.apk"
-        };
-        static readonly string[] FirefoxApks =
-        {
-            "firefox_base.apk", "firefox_split_config.mdpi.apk", "firefox_split_config.x86_64.apk"
         };
 
         // null = adb could not answer; otherwise the pm path output (base + splits).
@@ -2929,7 +3195,7 @@ namespace Parchisi
                 {
                     Log.Ok("game already installed, texture split verified");
                     RememberInstalled();
-                    BestEffortFirefox();
+                    BestEffortHostBrowser();
                     return true;
                 }
                 Log.Warn("game installed but WRONG texture split (etc1_rgb8 missing) -> would render black; reinstalling");
@@ -2938,7 +3204,7 @@ namespace Parchisi
                 Log.Warn("install marker present but Android does not see the game; installing again");
 
             if (!InstallGame()) return false;
-            BestEffortFirefox();
+            BestEffortHostBrowser();
             return true;
         }
 
@@ -3087,44 +3353,93 @@ namespace Parchisi
             return true;
         }
 
-        // Firefox is required for FACEBOOK LOGIN (WSA's WebView UA is rejected), but the
-        // game itself runs without it - so every failure here is logged, never fatal.
-        static void BestEffortFirefox()
+        // Links - and the Facebook login - belong in the WINDOWS default browser.
+        // WSA's own bridge (com.microsoft.windows.userapp) is both the Android browser
+        // role holder and a Chrome Custom Tabs provider (BrowserCustomTabsService), so
+        // a plain https intent and Facebook's login page alike are handed to Windows.
+        // Two things have to be true for a login to actually COMPLETE:
+        //   a) no in-WSA browser may hold the role - an older build gave it to Firefox,
+        //      which captured the login page and the Custom Tab as well;
+        //   b) the way BACK must exist. Facebook returns to fbconnect://cct.<package>/,
+        //      and Windows ships no handler for those schemes, so that redirect would
+        //      die in the browser ("you'll need a new app"). RegisterCallbackSchemes
+        //      points them at this exe; DeliverCallback then hands the URI to the
+        //      game with `adb shell am start -a VIEW`, which is the intent the Android
+        //      browser would have raised itself.
+        // Everything here is best-effort; the game runs without any of it.
+        static readonly string[] CallbackSchemes = { "fbconnect", "fb371497349895146", "skps" };
+
+        static void RegisterCallbackSchemes()
         {
             try
             {
-                var p = Adb("shell pm path " + FirefoxPackage, 10000);
-                var have = p != null && p.IndexOf("package:", StringComparison.Ordinal) >= 0;
-                if (!have)
+                // The handler is THIS exe, not WsaClient. WsaClient's /launch takes a
+                // package URI, and whether it forwards an extra URL argument into the
+                // app is undocumented; adb (`am start -a VIEW -d <uri>`) is the
+                // documented path and it is also the one that can be logged. A login
+                // therefore ends here, and DeliverCallback pushes it the last hop.
+                var exe = Assembly.GetExecutingAssembly().Location;
+                if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
                 {
-                    var missing = FirefoxApks.Where(f => !File.Exists(Path.Combine(PayloadDir, f))).ToArray();
-                    if (missing.Length > 0)
+                    Log.Warn("  login callback not wired: the launcher path is not on disk");
+                    return;
+                }
+                var command = "\"" + exe + "\" --callback \"%1\"";
+                var changed = 0;
+                foreach (var scheme in CallbackSchemes)
+                {
+                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + scheme))
                     {
-                        Log.Warn("Firefox APKs missing (" + string.Join(", ", missing) +
-                                 ") - Facebook login will fail in the built-in WebView");
-                        return;
+                        if (key == null) continue;
+                        if (key.GetValue("URL Protocol") == null) key.SetValue("URL Protocol", "");
+                        using (var cmd = key.CreateSubKey(@"shell\open\command"))
+                        {
+                            if (cmd == null) continue;
+                            if (command.Equals(cmd.GetValue("") as string, StringComparison.OrdinalIgnoreCase)) continue;
+                            cmd.SetValue("", command);
+                            changed++;
+                        }
                     }
-                    var paths = string.Join(" ", FirefoxApks.Select(f => "\"" + Path.Combine(PayloadDir, f) + "\"").ToArray());
-                    Log.Info("installing Firefox (best-effort, for Facebook login)");
-                    var o = Adb("install-multiple -r -g " + paths, 15 * 60 * 1000);
-                    if (o == null) Log.Warn("Firefox install failed (adb) - Facebook login will fail in the built-in WebView");
-                    else Log.Ok("Firefox installed");
+                }
+                if (changed > 0)
+                    Log.Ok("login callback wired: the browser redirect re-enters the game (" + changed + " scheme(s))");
+                else Log.Info("  login callback already wired");
+            }
+            catch (Exception ex) { Log.Warn("  login callback not wired: " + ex.Message); }
+        }
+
+        static void BestEffortHostBrowser()
+        {
+            RegisterCallbackSchemes();      // host-side, so it works even when adb does not
+            try
+            {
+                // An older build installed Firefox and made it the default browser. Left
+                // in place it would capture both the login page and the Custom Tab, which
+                // is exactly the behaviour this replaces - so remove it when found.
+                var installed = Adb("shell pm path " + FirefoxPackage, 10000);
+                if (installed != null && installed.IndexOf("package:", StringComparison.Ordinal) >= 0)
+                {
+                    Log.Info("removing the in-WSA Firefox an older build installed (the login now runs in the Windows browser)");
+                    var u = Adb("uninstall " + FirefoxPackage, 2 * 60 * 1000);
+                    if (u != null) Log.Ok("  Firefox removed");
+                    else Log.Warn("  Firefox could not be removed; the browser role is handed back below");
                 }
 
-                // The game opens login links through the Android browser role; without
-                // the role the link lands in the rejected WebView again.
+                // The Android browser role must sit on the Windows bridge; anywhere else
+                // (Firefox, or a holder that can no longer render) keeps links inside WSA.
                 var d = Adb("shell dumpsys role", 40000);
                 if (d == null) { Log.Warn("  browser role not checked (adb)"); return; }
                 var i = d.IndexOf("android.app.role.BROWSER", StringComparison.Ordinal);
-                var tail = i >= 0 ? d.Substring(i, Math.Min(400, d.Length - i)) : "";
-                if (tail.IndexOf(FirefoxPackage, StringComparison.Ordinal) >= 0) { Log.Info("  default browser: Firefox"); return; }
-                Log.Info("setting Firefox as the default browser...");
-                var r = Adb("shell cmd role add-role-holder android.app.role.BROWSER " + FirefoxPackage, 30000);
-                if (r != null) Log.Ok("  browser role -> Firefox");
+                var tail = i >= 0 ? d.Substring(i, Math.Min(200, d.Length - i)) : "";
+                if (tail.IndexOf(UserAppPackage, StringComparison.Ordinal) >= 0)
+                { Log.Info("  default browser: the Windows bridge"); return; }
+                Log.Info("handing the Android browser role to the Windows bridge...");
+                var r = Adb("shell cmd role add-role-holder android.app.role.BROWSER " + UserAppPackage, 30000);
+                if (r != null) Log.Ok("  browser role -> Windows");
                 else Log.Warn("  browser role not set (best-effort)");
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { Log.Warn("Firefox best-effort step failed: " + ex.Message); }
+            catch (Exception ex) { Log.Warn("host browser step failed: " + ex.Message); }
         }
 
         // ------------------------------------------------------- 11. launch

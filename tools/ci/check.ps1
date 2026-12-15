@@ -9,8 +9,9 @@
   Checks
     hygiene    the files that ship to users (src + README) carry no personal
                paths, no session temp dirs, no unfinished-work markers
-    manifest   the exe still self-elevates (requireAdministrator) and declares
-               PerMonitorV2 - losing either silently breaks a clean-machine run
+    manifest   the exe still runs unelevated (asInvoker) and declares
+               PerMonitorV2 - setup asks for admin itself, and a forced
+               requireAdministrator would put a UAC prompt on every launch
     readme     every relative link / image in README.md resolves to a file that
                exists, so screenshots cannot rot
     dialogs    user-facing questions and failures go through AskPrompt /
@@ -82,17 +83,21 @@ switch ($Check) {
         $m = Join-Path $root 'tools\app.manifest'
         if (-not (Test-Path -LiteralPath $m)) { Fail 'tools\app.manifest is missing' }
         $raw = [IO.File]::ReadAllText($m)
-        # Without requireAdministrator: Add-AppxPackage -Register fails 0x80073D28
-        # on a clean machine (packaged service), and the Hyper-V cmdlets fail too.
-        if ($raw -notmatch 'requestedExecutionLevel[^>]*level="requireAdministrator"') {
-            Fail 'app.manifest no longer requests requireAdministrator - registration would fail 0x80073D28'
+        # asInvoker: a provisioned double-click must launch the game with no UAC
+        # prompt. Setup elevates itself (`runas` + --setup) only when the machine
+        # needs provisioning or repair, and registration is what needs it.
+        if ($raw -notmatch 'requestedExecutionLevel[^>]*level="asInvoker"') {
+            Fail 'app.manifest no longer requests asInvoker - every double-click would cost a UAC prompt'
+        }
+        if ($raw -match 'requireAdministrator') {
+            Fail 'app.manifest forces requireAdministrator again - the game launch does not need admin'
         }
         # Without PerMonitorV2 the hard-coded prompt layout renders wrong at
         # non-100% display scaling (measured: the download prompt has a 6 px gap).
         if ($raw -notmatch 'PerMonitorV2') {
             Fail 'app.manifest no longer declares PerMonitorV2 DPI awareness'
         }
-        Pass 'manifest: requireAdministrator + PerMonitorV2 present'
+        Pass 'manifest: asInvoker + PerMonitorV2 present'
     }
 
     'readme' {
@@ -212,16 +217,26 @@ switch ($Check) {
             Fail 'the post-install texture-split verification disappeared'
         }
 
-        # Firefox is the Facebook login path: the game's WebView UA is rejected
-        # by Facebook, so the browser role holder must stay in the payload.
-        if ($raw -notmatch 'firefox_base\.apk') {
-            Fail 'the Firefox APK list disappeared - Facebook login would break again'
+        # Links and the Facebook login belong in the WINDOWS default browser. WSA's
+        # bridge (com.microsoft.windows.userapp) is both the Android browser role
+        # holder and a Custom Tabs provider, so an in-WSA Firefox captures BOTH paths
+        # and must not come back. The callback schemes are what lets Facebook's
+        # fbconnect:// redirect re-enter the game: the browser starts this exe with
+        # --callback, and that path pushes the URI into the game over adb.
+        if ($raw -match 'firefox_base\.apk') {
+            Fail 'an in-WSA Firefox is back in the source - it would capture the browser role and Custom Tabs'
         }
-        if ($raw -notmatch 'org\.mozilla\.firefox') {
-            Fail 'the Firefox package id disappeared from the source'
+        if ($raw -notmatch 'com\.microsoft\.windows\.userapp') {
+            Fail 'the Windows browser bridge (com.microsoft.windows.userapp) disappeared from the source'
+        }
+        if ($raw -notmatch 'fbconnect') {
+            Fail 'the Facebook login callback scheme disappeared - the browser redirect could not re-enter the game'
+        }
+        if ($raw -notmatch '--callback') {
+            Fail 'the callback re-entry argument (--callback) disappeared from the source'
         }
         if ($raw -notmatch 'android\.app\.role\.BROWSER') {
-            Fail 'the browser-role handoff to Firefox disappeared'
+            Fail 'the browser-role check disappeared from the source'
         }
 
         # Four backslashes in a row in the SOURCE is a C# string holding TWO, and

@@ -1,19 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The launcher MUST run elevated.
+  The launcher runs asInvoker on purpose.
 
-  Reason: registering the WSA package (-Register) requires admin on a clean
-  machine - it fails 0x80073D28 without it - and Get-VHD / New-VHD (used to
-  seed the userdata template) are Hyper-V cmdlets that also demand elevation.
-  Unelevated registration was measured failing; elevated registration returns
-  status=Ok.
+  A normal double-click must feel like an app icon: once the machine is
+  provisioned it only opens wsa://<game package> and follows the game, which
+  needs no elevation at all. Registering the WSA package (-Register) and the
+  Get-VHD / New-VHD calls still need admin on a clean machine (registration
+  fails 0x80073D28 unelevated), so those runs ask for it themselves: Main
+  relaunches the exe with the `runas` verb and the setup flag, which is exactly
+  one UAC prompt on first run and never again.
 -->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity version="1.0.0.0" name="GoodPizzaGreatPizza.Launcher"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>
