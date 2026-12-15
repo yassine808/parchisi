@@ -824,6 +824,21 @@ namespace Parchisi
                 // at this exe if the folder moved since setup last ran.
                 RegisterCallbackSchemes();
 
+                // After a reboot WSA is not running. Wake it the way the setup run
+                // does (protocol activation of a package every GApps build carries),
+                // so a cold double-click does not stall on a dead wsa://<game>.
+                // The first-boot consent dialog and the crash probe are handled by
+                // the same code; if it cannot come up, setup is the right answer.
+                if (!PortOpen(AdbPort))
+                {
+                    Log.Info("WSA is not running; waking it before the game");
+                    if (!BootWsa())
+                    {
+                        Log.Warn("  Android did not come up; setup will check the install");
+                        return null;
+                    }
+                }
+
                 Log.Info("provisioned: launching " + GamePackage + " directly");
                 if (!Open("wsa://" + GamePackage))
                 {
